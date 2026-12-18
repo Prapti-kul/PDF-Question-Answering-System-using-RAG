@@ -1,286 +1,665 @@
-"""
-PDF Question Answering using RAG (Retrieval-Augmented Generation)
 
-Pipeline:
-PDF -> text per page -> chunks -> embeddings -> FAISS index
-Question -> embedding -> top-k similar chunks -> prompt -> local LLM (Ollama) -> answer
-
-Run:
-    ollama pull llama3
-    streamlit run app.py
-"""
-
-import io
-
-import faiss
-import numpy as np
-import requests
 import streamlit as st
-from pypdf import PdfReader
-from sentence_transformers import SentenceTransformer
+import pandas as pd
+from pathlib import Path
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
-EMBED_MODEL = "all-MiniLM-L6-v2"
-
-st.set_page_config(page_title="PDF Q&A using RAG", page_icon="📄", layout="wide")
+from src.financial_qa_system import FinancialQASystem
+from src.balance_sheet_analyzer import BalanceSheetAnalyzer
 
 
-# ---------------------------------------------------------------
-# Step 1 : Load the embedding model (once)
-# ---------------------------------------------------------------
-@st.cache_resource
-def load_embedding_model():
-    return SentenceTransformer(EMBED_MODEL)
+# --------------------------------------------------
+# PAGE CONFIGURATION
+# --------------------------------------------------
 
-
-# ---------------------------------------------------------------
-# Step 2 : Extract text page by page (so we can cite page numbers)
-# ---------------------------------------------------------------
-def extract_pages(file_name, file_bytes):
-    pages = []
-    try:
-        reader = PdfReader(io.BytesIO(file_bytes))
-        for page_no, page in enumerate(reader.pages, start=1):
-            text = page.extract_text() or ""
-            if text.strip():
-                pages.append({"source": file_name, "page": page_no, "text": text})
-    except Exception as e:
-        st.error(f"Could not read {file_name}: {e}")
-    return pages
-
-
-# ---------------------------------------------------------------
-# Step 3 : Split text into overlapping chunks (tries to end on a sentence)
-# ---------------------------------------------------------------
-def split_into_chunks(pages, chunk_size, overlap):
-    chunks = []
-
-    for p in pages:
-        text = " ".join(p["text"].split())  # clean extra spaces/newlines
-        start = 0
-
-        while start < len(text):
-            end = min(start + chunk_size, len(text))
-
-            # Prefer to cut at the end of a sentence
-            if end < len(text):
-                cut = text.rfind(". ", start + chunk_size // 2, end)
-                if cut != -1:
-                    end = cut + 1
-
-            chunk_text = text[start:end].strip()
-            if chunk_text:
-                chunks.append({
-                    "source": p["source"],
-                    "page": p["page"],
-                    "text": chunk_text
-                })
-
-            if end >= len(text):
-                break
-
-            start = max(end - overlap, start + 1)
-
-    return chunks
-
-
-# ---------------------------------------------------------------
-# Step 4 : Build the FAISS vector index (cached, so it is not rebuilt
-#          every time the user types a question)
-# ---------------------------------------------------------------
-@st.cache_resource(show_spinner=False)
-def build_index(files_data, chunk_size, overlap):
-    model = load_embedding_model()
-
-    pages = []
-    for file_name, file_bytes in files_data:
-        pages.extend(extract_pages(file_name, file_bytes))
-
-    chunks = split_into_chunks(pages, chunk_size, overlap)
-    if not chunks:
-        return None, [], 0
-
-    texts = [c["text"] for c in chunks]
-
-    # Normalised embeddings + inner product = cosine similarity
-    embeddings = model.encode(
-        texts,
-        normalize_embeddings=True,
-        show_progress_bar=False
-    ).astype("float32")
-
-    index = faiss.IndexFlatIP(embeddings.shape[1])
-    index.add(embeddings)
-
-    return index, chunks, len(pages)
-
-
-# ---------------------------------------------------------------
-# Step 5 : Retrieve the most relevant chunks for a question
-# ---------------------------------------------------------------
-def search_chunks(question, index, chunks, top_k, min_score):
-    model = load_embedding_model()
-
-    q_emb = model.encode(
-        [question],
-        normalize_embeddings=True,
-        show_progress_bar=False
-    ).astype("float32")
-
-    scores, ids = index.search(q_emb, min(top_k, len(chunks)))
-
-    results = []
-    for score, i in zip(scores[0], ids[0]):
-        if i != -1 and score >= min_score:
-            results.append({**chunks[i], "score": float(score)})
-
-    return results
-
-
-# ---------------------------------------------------------------
-# Step 6 : Ask the local LLM through Ollama
-# ---------------------------------------------------------------
-def ask_llm(question, context, history, model_name):
-    history_text = ""
-    for turn in history[-6:]:  # last 3 question/answer pairs
-        role = "User" if turn["role"] == "user" else "Assistant"
-        history_text += f"{role}: {turn['content']}\n"
-
-    prompt = f"""You are a document question answering assistant.
-
-Rules:
-1. Answer ONLY from the context below.
-2. Do not use outside knowledge.
-3. If the answer is not in the context, say exactly:
-   "I could not find the answer in the uploaded PDF."
-4. Keep the answer clear and simple. Use bullet points when helpful.
-
-Previous conversation:
-{history_text}
-
-Context:
-{context}
-
-Question:
-{question}
-
-Answer:"""
-
-    payload = {"model": model_name, "prompt": prompt, "stream": False}
-
-    try:
-        response = requests.post(OLLAMA_URL, json=payload, timeout=180)
-        response.raise_for_status()
-        return response.json()["response"].strip()
-
-    except requests.exceptions.ConnectionError:
-        return "Ollama is not running. Start Ollama and run: `ollama pull " + model_name + "`"
-    except requests.exceptions.Timeout:
-        return "The model took too long to respond. Try a smaller model or a shorter question."
-    except Exception as e:
-        return f"Error while talking to the LLM: {e}"
-
-
-# ---------------------------------------------------------------
-# Sidebar : settings
-# ---------------------------------------------------------------
-with st.sidebar:
-    st.header("Settings")
-
-    model_name = st.text_input("Ollama model", value="llama3")
-    chunk_size = st.slider("Chunk size (characters)", 200, 1500, 600, step=50)
-    overlap = st.slider("Chunk overlap (characters)", 0, 300, 100, step=10)
-    top_k = st.slider("Chunks to retrieve (top_k)", 1, 8, 4)
-    min_score = st.slider(
-        "Minimum similarity score", 0.0, 0.8, 0.25, step=0.05,
-        help="Chunks scoring below this are ignored. If nothing passes, "
-             "the app says the answer was not found instead of guessing."
-    )
-
-    if st.button("Clear chat"):
-        st.session_state.messages = []
-        st.rerun()
-
-    st.caption("Embeddings: all-MiniLM-L6-v2 | Vector DB: FAISS | LLM: Ollama")
-
-
-# ---------------------------------------------------------------
-# Main page
-# ---------------------------------------------------------------
-st.title("📄 Chat with your PDFs (RAG)")
-st.write("Upload one or more PDFs and ask questions. Answers come only from your documents.")
-
-uploaded_files = st.file_uploader(
-    "Upload PDF files", type=["pdf"], accept_multiple_files=True
+st.set_page_config(
+    page_title="Bajaj Finance | Financial Intelligence",
+    page_icon="📊",
+    layout="wide"
 )
 
-if "messages" not in st.session_state:
-    st.session_state.messages = []
+BASE_DIR = Path(__file__).resolve().parent
 
-if not uploaded_files:
-    st.info("Upload at least one PDF to begin.")
+FINANCIAL_CSV = BASE_DIR / "reports" / "financial_metrics.csv"
+BALANCE_SHEET_CSV = BASE_DIR / "reports" / "balance_sheet_metrics.csv"
+
+
+# --------------------------------------------------
+# LOAD DATA
+# --------------------------------------------------
+
+@st.cache_data
+def load_financial_data():
+    return pd.read_csv(FINANCIAL_CSV)
+
+
+@st.cache_data
+def load_balance_sheet_data():
+    return pd.read_csv(BALANCE_SHEET_CSV)
+
+
+@st.cache_resource
+def load_qa_system():
+    return FinancialQASystem()
+
+
+@st.cache_resource
+def load_balance_analyzer():
+    return BalanceSheetAnalyzer(str(BALANCE_SHEET_CSV))
+
+
+try:
+    financial_df = load_financial_data()
+    balance_df = load_balance_sheet_data()
+
+except Exception as error:
+    st.error(f"Unable to load financial data: {error}")
     st.stop()
 
-# Convert uploads to hashable data so the index can be cached
-files_data = tuple((f.name, f.getvalue()) for f in uploaded_files)
 
-with st.spinner("Reading PDFs and building the vector index..."):
-    index, chunks, page_count = build_index(files_data, chunk_size, overlap)
+# --------------------------------------------------
+# HELPER FUNCTIONS
+# --------------------------------------------------
 
-if index is None:
-    st.error("No readable text found. Scanned PDFs need OCR, which this app does not do.")
-    st.stop()
+def get_metric(metric, statement_type, year):
 
-c1, c2, c3 = st.columns(3)
-c1.metric("Files", len(uploaded_files))
-c2.metric("Pages with text", page_count)
-c3.metric("Chunks indexed", len(chunks))
+    result = financial_df[
+        (financial_df["metric"].str.lower() == metric.lower())
+        & (
+            financial_df["statement_type"].str.lower()
+            == statement_type.lower()
+        )
+    ]
 
-# Show previous messages
-for msg in st.session_state.messages:
-    with st.chat_message(msg["role"]):
-        st.write(msg["content"])
-        if msg.get("sources"):
-            with st.expander("Sources"):
-                for s in msg["sources"]:
-                    st.markdown(
-                        f"**{s['source']} - page {s['page']}** (score {s['score']:.2f})"
-                    )
-                    st.caption(s["text"])
+    if result.empty:
+        return None
 
-# New question
-question = st.chat_input("Ask a question about your PDFs")
+    return float(result.iloc[0][year])
 
-if question:
-    with st.chat_message("user"):
-        st.write(question)
 
-    with st.chat_message("assistant"):
-        with st.spinner("Searching the documents..."):
-            results = search_chunks(question, index, chunks, top_k, min_score)
+def get_metric_page(metric, statement_type):
 
-        if not results:
-            answer = "I could not find the answer in the uploaded PDF."
+    result = financial_df[
+        (financial_df["metric"].str.lower() == metric.lower())
+        & (
+            financial_df["statement_type"].str.lower()
+            == statement_type.lower()
+        )
+    ]
+
+    if result.empty:
+        return None
+
+    return int(result.iloc[0]["page"])
+
+
+def format_crore(value):
+
+    if value is None:
+        return "N/A"
+
+    return f"₹{value:,.2f} Cr"
+
+
+# --------------------------------------------------
+# HEADER
+# --------------------------------------------------
+
+st.title("📊 Bajaj Finance")
+st.subheader("Financial Document Intelligence")
+
+st.markdown(
+    """
+    An AI-powered financial analysis platform built using
+    **Python, FAISS, Sentence Transformers, Llama 3 and Streamlit**.
+
+    Analyze annual report data, compare financial performance,
+    validate balance sheets and ask questions using RAG.
+    """
+)
+
+st.divider()
+
+
+# --------------------------------------------------
+# SIDEBAR
+# --------------------------------------------------
+
+with st.sidebar:
+
+    st.title("Financial Intelligence")
+
+    st.markdown("### Company Information")
+
+    st.write("**Company:** Bajaj Finance Limited")
+    st.write("**Annual Report:** 2024–25")
+    st.write("**Currency:** Indian Rupees")
+    st.write("**Unit:** Crore")
+
+    st.divider()
+
+    st.markdown("### Technologies")
+
+    st.write(
+        """
+        - Python
+        - Pandas
+        - Streamlit
+        - FAISS
+        - Sentence Transformers
+        - Llama 3
+        - Ollama
+        """
+    )
+
+    st.divider()
+
+    if st.button("Clear Chat History", use_container_width=True):
+
+        st.session_state.messages = []
+        st.session_state.pending_question = ""
+        st.rerun()
+
+
+# --------------------------------------------------
+# NAVIGATION
+# --------------------------------------------------
+
+overview_tab, qa_tab, comparison_tab, balance_tab = st.tabs(
+    [
+        "📈 Overview",
+        "💬 Financial Q&A",
+        "📊 Financial Comparison",
+        "⚖️ Balance Sheet"
+    ]
+)
+
+
+# ==================================================
+# TAB 1: OVERVIEW
+# ==================================================
+
+with overview_tab:
+
+    st.header("Financial Performance Overview")
+
+    statement_type = st.selectbox(
+        "Select Statement Type",
+        ["Consolidated", "Standalone"],
+        key="overview_statement"
+    )
+
+    year = st.selectbox(
+        "Select Financial Year",
+        ["fy2025", "fy2024"],
+        format_func=lambda x: x.upper(),
+        key="overview_year"
+    )
+
+    st.caption(
+        f"Showing {statement_type} financial results for {year.upper()}."
+    )
+
+    total_assets = get_metric(
+        "Total assets", statement_type, year
+    )
+
+    loans = get_metric(
+        "Loans", statement_type, year
+    )
+
+    revenue = get_metric(
+        "Total revenue from operations", statement_type, year
+    )
+
+    profit = get_metric(
+        "Profit after tax", statement_type, year
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Total Assets",
+        format_crore(total_assets)
+    )
+
+    col2.metric(
+        "Loans",
+        format_crore(loans)
+    )
+
+    col3.metric(
+        "Revenue from Operations",
+        format_crore(revenue)
+    )
+
+    col4.metric(
+        "Profit After Tax",
+        format_crore(profit)
+    )
+
+    st.divider()
+
+    st.subheader("Financial Metrics")
+
+    overview_metrics = [
+        "Loans",
+        "Total assets",
+        "Interest income",
+        "Total revenue from operations",
+        "Total expenses",
+        "Profit before tax",
+        "Profit after tax"
+    ]
+
+    overview_rows = []
+
+    for metric in overview_metrics:
+
+        value = get_metric(metric, statement_type, year)
+
+        if value is not None:
+
+            overview_rows.append({
+                "Metric": metric,
+                "Amount (₹ Crore)": value,
+                "PDF Page": get_metric_page(
+                    metric, statement_type
+                )
+            })
+
+    overview_table = pd.DataFrame(overview_rows)
+
+    st.dataframe(
+        overview_table,
+        use_container_width=True,
+        hide_index=True
+    )
+
+    st.subheader("Financial Performance: FY2024 vs FY2025")
+
+    chart_data = []
+
+    for metric in overview_metrics:
+
+        fy2024 = get_metric(
+            metric, statement_type, "fy2024"
+        )
+
+        fy2025 = get_metric(
+            metric, statement_type, "fy2025"
+        )
+
+        if fy2024 is not None and fy2025 is not None:
+
+            chart_data.append({
+                "Metric": metric,
+                "FY2024": fy2024,
+                "FY2025": fy2025
+            })
+
+    if chart_data:
+
+        chart_df = pd.DataFrame(chart_data).set_index("Metric")
+
+        st.bar_chart(chart_df)
+
+    st.caption(
+        "Source: Bajaj Finance Limited Annual Report 2024–25."
+    )
+
+
+# ==================================================
+# TAB 2: FINANCIAL QUESTION ANSWERING
+# ==================================================
+
+with qa_tab:
+
+    st.header("Financial Question Answering")
+
+    st.write(
+        "Ask questions about financial metrics, annual report "
+        "details, year-over-year growth and balance sheet information."
+    )
+
+    example_questions = [
+        "What were the consolidated total assets in FY2025?",
+        "What was the standalone profit after tax in FY2025?",
+        "What was the consolidated revenue from operations growth?",
+        "Explain the consolidated balance sheet of Bajaj Finance."
+    ]
+
+    selected_example = st.selectbox(
+        "Choose an example question",
+        ["Select a question"] + example_questions,
+        key="example_question"
+    )
+
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+
+    if "pending_question" not in st.session_state:
+        st.session_state.pending_question = ""
+
+    if st.button("Ask Example Question"):
+
+        if selected_example != "Select a question":
+            st.session_state.pending_question = selected_example
+
+    # Display chat history
+
+    for message in st.session_state.messages:
+
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
+
+    # Chat input
+
+    user_question = st.chat_input(
+        "Ask a financial question..."
+    )
+
+    if st.session_state.pending_question:
+
+        question = st.session_state.pending_question
+        st.session_state.pending_question = ""
+
+    else:
+
+        question = user_question
+
+    # Process question
+
+    if question:
+
+        st.session_state.messages.append({
+            "role": "user",
+            "content": question
+        })
+
+        with st.chat_message("user"):
+            st.markdown(question)
+
+        with st.chat_message("assistant"):
+
+            try:
+
+                with st.spinner(
+                    "Analyzing the annual report..."
+                ):
+
+                    qa_system = load_qa_system()
+
+                    answer = qa_system.ask(question)
+
+                st.markdown(answer)
+
+            except Exception as error:
+
+                answer = f"An error occurred: {error}"
+
+                st.error(answer)
+
+        st.session_state.messages.append({
+            "role": "assistant",
+            "content": answer
+        })
+
+
+# ==================================================
+# TAB 3: FINANCIAL COMPARISON
+# ==================================================
+
+with comparison_tab:
+
+    st.header("Financial Year Comparison")
+
+    st.write(
+        "Compare Bajaj Finance's financial performance "
+        "between FY2024 and FY2025."
+    )
+
+    comparison_statement = st.selectbox(
+        "Statement Type",
+        ["Consolidated", "Standalone"],
+        key="comparison_statement"
+    )
+
+    available_metrics = [
+        "Loans",
+        "Total assets",
+        "Interest income",
+        "Total revenue from operations",
+        "Total expenses",
+        "Profit before tax",
+        "Profit after tax"
+    ]
+
+    selected_metric = st.selectbox(
+        "Select Financial Metric",
+        available_metrics
+    )
+
+    fy2024_value = get_metric(
+        selected_metric,
+        comparison_statement,
+        "fy2024"
+    )
+
+    fy2025_value = get_metric(
+        selected_metric,
+        comparison_statement,
+        "fy2025"
+    )
+
+    if fy2024_value is not None and fy2025_value is not None:
+
+        absolute_change = fy2025_value - fy2024_value
+
+        if fy2024_value != 0:
+
+            growth = (
+                absolute_change / fy2024_value
+            ) * 100
+
         else:
-            context = "\n\n".join(
-                f"[{r['source']} p.{r['page']}] {r['text']}" for r in results
+
+            growth = None
+
+        col1, col2, col3 = st.columns(3)
+
+        col1.metric(
+            "FY2024",
+            format_crore(fy2024_value)
+        )
+
+        col2.metric(
+            "FY2025",
+            format_crore(fy2025_value)
+        )
+
+        col3.metric(
+            "Absolute Change",
+            format_crore(absolute_change)
+        )
+
+        if growth is not None:
+
+            st.metric(
+                "Year-over-Year Growth",
+                f"{growth:.2f}%"
             )
-            with st.spinner("Generating answer..."):
-                answer = ask_llm(
-                    question, context, st.session_state.messages, model_name
+
+        else:
+
+            st.metric(
+                "Year-over-Year Growth",
+                "N/A"
+            )
+
+        comparison_chart = pd.DataFrame(
+            {
+                "Amount (₹ Crore)": [
+                    fy2024_value,
+                    fy2025_value
+                ]
+            },
+            index=["FY2024", "FY2025"]
+        )
+
+        st.subheader("Comparison Chart")
+
+        st.bar_chart(comparison_chart)
+
+        st.caption(
+            "Source pages: FY2024 and FY2025 financial statements "
+            "in the annual report."
+        )
+
+    else:
+
+        st.warning("Financial data not available for this metric.")
+
+
+# ==================================================
+# TAB 4: BALANCE SHEET
+# ==================================================
+
+with balance_tab:
+
+    st.header("Balance Sheet Analysis")
+
+    st.write(
+        "Analyze consolidated assets, liabilities and equity "
+        "and validate the accounting equation."
+    )
+
+    balance_year = st.selectbox(
+        "Select Financial Year",
+        ["fy2025", "fy2024"],
+        format_func=lambda x: x.upper(),
+        key="balance_year"
+    )
+
+    try:
+
+        balance_analyzer = load_balance_analyzer()
+
+        validation = balance_analyzer.validate_balance_sheet(
+            balance_year
+        )
+
+        if "error" not in validation:
+
+            col1, col2, col3 = st.columns(3)
+
+            col1.metric(
+                "Total Assets",
+                format_crore(validation["total_assets"])
+            )
+
+            col2.metric(
+                "Total Liabilities",
+                format_crore(validation["total_liabilities"])
+            )
+
+            col3.metric(
+                "Total Equity",
+                format_crore(validation["total_equity"])
+            )
+
+            st.divider()
+
+            st.subheader("Balance Sheet Validation")
+
+            if validation["balanced"]:
+
+                st.success(
+                    "Balance sheet is balanced. "
+                    "Assets = Liabilities + Equity."
                 )
 
-        st.write(answer)
+            else:
 
-        if results:
-            with st.expander("Sources"):
-                for s in results:
-                    st.markdown(
-                        f"**{s['source']} - page {s['page']}** (score {s['score']:.2f})"
-                    )
-                    st.caption(s["text"])
+                st.error(
+                    "Balance sheet validation failed. "
+                    "Please investigate the difference."
+                )
 
-    st.session_state.messages.append({"role": "user", "content": question})
-    st.session_state.messages.append(
-        {"role": "assistant", "content": answer, "sources": results}
-    )
+            st.metric(
+                "Difference",
+                format_crore(validation["difference"])
+            )
+
+            st.write(
+                "**Calculated Liabilities + Equity:** ",
+                format_crore(
+                    validation[
+                        "calculated_liabilities_and_equity"
+                    ]
+                )
+            )
+
+            st.write(
+                "**Reported Liabilities + Equity:** ",
+                format_crore(
+                    validation[
+                        "reported_liabilities_and_equity"
+                    ]
+                )
+            )
+
+            st.divider()
+
+            st.subheader("Detailed Balance Sheet Metrics")
+
+            detailed_balance = balance_analyzer.get_balance_sheet(
+                balance_year
+            )
+
+            st.dataframe(
+                detailed_balance,
+                use_container_width=True,
+                hide_index=True
+            )
+
+            st.subheader("Assets vs Liabilities and Equity")
+
+            chart_df = pd.DataFrame(
+                {
+                    "Amount (₹ Crore)": [
+                        validation["total_assets"],
+                        validation["total_liabilities"],
+                        validation["total_equity"]
+                    ]
+                },
+                index=[
+                    "Total Assets",
+                    "Total Liabilities",
+                    "Total Equity"
+                ]
+            )
+
+            st.bar_chart(chart_df)
+
+        else:
+
+            st.error(validation["error"])
+
+    except Exception as error:
+
+        st.error(
+            f"Unable to load balance sheet analysis: {error}"
+        )
+
+
+# --------------------------------------------------
+# FOOTER
+# --------------------------------------------------
+
+st.divider()
+
+st.caption(
+    "Financial Document Intelligence | "
+    "Bajaj Finance Annual Report 2024–25 | "
+    "Built with Python, Streamlit, FAISS and Llama 3"
+)
